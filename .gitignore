@@ -1,0 +1,11 @@
+.env*
+*.sql
+*.jks
+*.keystore
+key.properties
+local.properties
+.dart_tool/
+.gradle/
+.idea/
+build/
+*.log
