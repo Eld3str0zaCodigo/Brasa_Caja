@@ -129,6 +129,10 @@ struct Comanda: Identifiable {
         if !line.temperature.isEmpty { parts.append(line.temperature) }
         return p.name + " · " + parts.joined(separator: ", ")
     }
+    func signature(_ line: Comanda) -> String {
+        let components = demand([line]).sorted { $0.key < $1.key }.map { "\($0.key):\($0.value)" }.joined(separator: ",")
+        return (product(line.product)?.category ?? "") + "|" + label(line) + "|" + String(price(line)) + "|" + components
+    }
     var total: Int { cart.reduce(0) { $0 + price($1) * $1.qty } }
     func demand(_ lines: [Comanda]) -> [Int:Int] {
         var result: [Int:Int] = [:]
@@ -182,12 +186,12 @@ struct Comanda: Identifiable {
         let generation = revision
         defer { fetching = false }
         do {
-            let old = Dictionary(uniqueKeysWithValues: cart.map { ($0.id, label($0) + "|" + String(price($0))) })
+            let old = Dictionary(uniqueKeysWithValues: cart.map { ($0.id, signature($0)) })
             let next: Estado = try await api.solicitar("state", token: s.token)
             guard session?.token == s.token, !busy, revision == generation else { return }
             state = next
             let count = cart.count
-            cart.removeAll { !valid($0) || old[$0.id] != label($0) + "|" + String(price($0)) }
+            cart.removeAll { !valid($0) || old[$0.id] != signature($0) }
             if cart.count != count { message = "Cambió la carta. Vuelve a seleccionar las unidades afectadas." }
             error = ""
         } catch { if session?.token == s.token && revision == generation { handle(error) } }
@@ -297,7 +301,7 @@ private struct Area: Identifiable {
     let id, title, icon: String
     static let all = [Area(id:"caja",title:"Caja",icon:"creditcard"), Area(id:"cocina",title:"Cocina",icon:"fork.knife"), Area(id:"admin",title:"Administración",icon:"storefront")]
 }
-@main struct BrasaCajaApp: App {
+@main @MainActor struct BrasaCajaApp: App {
     @StateObject private var store = CajaStore()
     var body: some Scene {
         WindowGroup {
@@ -309,7 +313,7 @@ private struct Area: Identifiable {
         }
     }
 }
-private struct Login: View {
+@MainActor private struct Login: View {
     @ObservedObject var store: CajaStore
     @State private var area = "caja"
     @State private var user = "caja"
@@ -373,7 +377,7 @@ private enum Tab: String, CaseIterable, Identifiable {
     var icon: String { switch self { case .caja: return "creditcard"; case .cocina: return "fork.knife"; case .admin: return "shippingbox"; case .ventas: return "receipt" } }
     var heading: String { switch self { case .cocina: return "Pedidos en cocina"; case .ventas: return "Resumen de ventas"; default: return rawValue } }
 }
-private struct Workspace: View {
+@MainActor private struct Workspace: View {
     @ObservedObject var store: CajaStore
     let session: Sesion
     @State private var tab: Tab
@@ -476,8 +480,8 @@ private struct Chips: View {
                 ForEach(values,id:\.self) { value in
                     Button { selected = value } label: {
                         Text(value).font(.subheadline.weight(.semibold)).padding(.horizontal,13).padding(.vertical,9)
-                            .foregroundStyle(selected == value ? .white : ink)
-                            .background(selected == value ? ink : .white,in:Capsule())
+                            .foregroundStyle(selected == value ? Color.white : ink)
+                            .background(selected == value ? ink : Color.white,in:Capsule())
                             .overlay(Capsule().stroke(edge,lineWidth:1))
                     }.buttonStyle(.plain)
                 }
@@ -495,7 +499,7 @@ private struct UnitSelection: Identifiable {
     let product: Producto
     let existing: Comanda?
 }
-private struct Register: View {
+@MainActor private struct Register: View {
     @ObservedObject var store: CajaStore
     @State private var started = false
     @State private var paused = false
@@ -561,7 +565,7 @@ private struct Register: View {
                 }.buttonStyle(Primary()).padding(12).disabled(!complete || store.busy).opacity(complete ? 1 : 0.5)
             }
         }.sheet(item:$chosen) { selection in
-            Customize(store:store,product:selection.product,initial:selection.existing) { line in
+            Customize(store:store,product:selection.product,slot:selection.slot.id,initial:selection.existing) { line in
                 var l=line; l.slot=selection.slot.id
                 store.cart.removeAll { $0.slot==selection.slot.id }
                 store.cart.append(l)
@@ -637,15 +641,16 @@ private struct ProductCard: View {
             .overlay(RoundedRectangle(cornerRadius:15).stroke(edge))
     }
 }
-private struct Customize: View {
+@MainActor private struct Customize: View {
     @ObservedObject var store: CajaStore
     let product: Producto
     let add: (Comanda)->Void
     @Environment(\.dismiss) private var dismiss
     @State private var line: Comanda
-    init(store:CajaStore,product:Producto,initial:Comanda? = nil,add:@escaping (Comanda)->Void) {
+    init(store:CajaStore,product:Producto,slot:UUID,initial:Comanda? = nil,add:@escaping (Comanda)->Void) {
         self.store = store; self.product = product; self.add = add
         var l = initial ?? Comanda(product:product.id)
+        l.slot = slot
         if initial == nil && product.form == "drink" { l.temperature = product.temperature == "Ambas" ? "Helada" : product.temperature }
         _line = State(initialValue:l)
     }
@@ -694,7 +699,7 @@ private struct Customize: View {
                             }
                         }
                     }
-                    let shortages = store.shortages(store.cart.filter { $0.id != line.id }+[line])
+                    let shortages = store.shortages(store.cart.filter { $0.slot != line.slot }+[line])
                     if !shortages.isEmpty {
                         Panel { VStack(alignment:.leading) { Text("Falta stock").bold().foregroundStyle(ember); ForEach(shortages,id:\.self) { Text($0) } } }
                     }
@@ -709,7 +714,7 @@ private struct Customize: View {
         }
     }
 }
-private struct Checkout: View {
+@MainActor private struct Checkout: View {
     @ObservedObject var store: CajaStore
     let complete: ()->Void
     @Environment(\.dismiss) private var dismiss
@@ -744,7 +749,7 @@ private struct Checkout: View {
         }.interactiveDismissDisabled(store.busy)
     }
 }
-private struct Kitchen: View {
+@MainActor private struct Kitchen: View {
     @ObservedObject var store: CajaStore
     let role: String
     @Binding var stage: String
@@ -762,7 +767,7 @@ private struct Kitchen: View {
         }.refreshable { await store.reload() }
     }
 }
-private struct Ticket: View {
+@MainActor private struct Ticket: View {
     @ObservedObject var store: CajaStore
     let order: Pedido
     let role: String
@@ -803,7 +808,7 @@ private struct Ticket: View {
         Button { Task { await store.mutate("status",["id":order.id,"status":status]) } } label: { Text(label).frame(maxWidth:.infinity) }.buttonStyle(Primary()).disabled(store.busy)
     }
 }
-private struct Sales: View {
+@MainActor private struct Sales: View {
     @ObservedObject var store: CajaStore
     @State private var date = Date()
     private var formatter: DateFormatter {
@@ -860,7 +865,7 @@ private extension CajaStore {
     func addon(_ id: Int) -> Opcion? { addons.first { $0.id == id } }
     var recipeIngredients: [Insumo] { ingredients.filter { $0.stock_only == 0 && $0.packaged == 0 && addon($0.id)?.kind != "Crema" } }
 }
-private struct Administration: View {
+@MainActor private struct Administration: View {
     @ObservedObject var store: CajaStore
     @State private var section: AdminSection?
     @State private var category = ""
@@ -1026,7 +1031,7 @@ private struct Administration: View {
         Button { editor = .remove(action,id,name,detail) } label: { Image(systemName:"trash").padding(7) }.buttonStyle(.plain).foregroundStyle(ember).disabled(store.busy).accessibilityLabel("Retirar \(name)")
     }
 }
-private struct EditorShell<Content:View>: View {
+@MainActor private struct EditorShell<Content:View>: View {
     @ObservedObject var store: CajaStore
     let title: String
     let localError: String
@@ -1076,7 +1081,7 @@ private func amount(_ text:String,minimum:Int=0,maxValue:Int=9999) -> Int? {
     guard let n = Int(text.trimmingCharacters(in:.whitespacesAndNewlines)), n >= minimum, n <= maxValue else { return nil }
     return n
 }
-private struct CategoryEditor: View {
+@MainActor private struct CategoryEditor: View {
     @ObservedObject var store: CajaStore
     let category: Categoria?
     @State private var name: String
@@ -1102,7 +1107,7 @@ private struct CategoryEditor: View {
         Task { if await store.mutate("category",body) { dismiss() } }
     }
 }
-private struct RemoveCategoryEditor: View {
+@MainActor private struct RemoveCategoryEditor: View {
     @ObservedObject var store: CajaStore
     let category: Categoria
     @State private var retire = false
@@ -1138,7 +1143,7 @@ private struct RemoveCategoryEditor: View {
         Task { if await store.mutate("removeCategory",body) { dismiss() } }
     }
 }
-private struct RemoveEditor: View {
+@MainActor private struct RemoveEditor: View {
     @ObservedObject var store:CajaStore
     let action:String
     let id:Int
@@ -1151,7 +1156,7 @@ private struct RemoveEditor: View {
         }
     }
 }
-private struct AmountEditor: View {
+@MainActor private struct AmountEditor: View {
     @ObservedObject var store:CajaStore
     let item:Insumo
     let action:String
@@ -1175,7 +1180,7 @@ private struct AmountEditor: View {
         Task { if await store.mutate(action,["id":item.id,field:n]) { dismiss() } }
     }
 }
-private struct StockEditor: View {
+@MainActor private struct StockEditor: View {
     @ObservedObject var store:CajaStore
     @State private var name=""
     @State private var unit="unidades"
@@ -1198,7 +1203,7 @@ private struct StockEditor: View {
         Task { if await store.mutate("stockItem",["name":name,"unit":unit,"stock":qty,"minimum":min]) { dismiss() } }
     }
 }
-private struct IngredientEditor: View {
+@MainActor private struct IngredientEditor: View {
     @ObservedObject var store:CajaStore
     let item:Insumo?
     let kind:String
@@ -1264,7 +1269,7 @@ private struct IngredientEditor: View {
         Task { if await store.mutate("ingredient",body) { dismiss() } }
     }
 }
-private struct ProductEditor: View {
+@MainActor private struct ProductEditor: View {
     @ObservedObject var store:CajaStore
     let product:Producto?
     @State private var category:String
