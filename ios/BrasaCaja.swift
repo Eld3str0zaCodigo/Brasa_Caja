@@ -68,7 +68,7 @@ struct PanelWeb: UIViewRepresentable {
     var body: some Scene { WindowGroup { Principal() } }
 }
 struct Principal: View {
-    @AppStorage("servidor") var servidor = ""
+    @AppStorage("servidor") var servidor = "https://brasa-caja.onrender.com"
     @State private var usuario = ""
     @State private var clave = ""
     @State private var sesion: Sesion?

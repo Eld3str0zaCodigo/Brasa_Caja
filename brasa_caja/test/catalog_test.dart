@@ -64,7 +64,7 @@ void main() {
     await tap(find.byTooltip('Sumar Hamburguesas'));
     await tap(find.text('Empezar pedido (2)'));
     await tap(find.widgetWithText(ChoiceChip, 'Clásica'));
-    await tap(find.byType(FilterChip));
+    await tap(find.byTooltip('Agregar Carne'));
     await tap(find.byType(CheckboxListTile));
     await tap(find.text('Confirmar · S/ 16.50'));
     await tap(find.widgetWithText(ChoiceChip, 'Clásica'));
@@ -103,12 +103,13 @@ void main() {
     expect(find.byType(TextFormField), findsOneWidget);
     expect(find.text('Disponible en hamburguesas'), findsOneWidget);
     await tap(find.text('Cancelar'));
-    await tap(find.text('Carta'));
+    await tap(find.byType(BackButton));
+    await tap(find.text('Productos de la carta'));
     await tap(find.byType(DropdownButtonFormField<String>));
     await tap(find.text('Bebidas').last);
-    await tap(find.text('Crear bebida'));
+    await tap(find.text('Crear producto'));
     expect(find.text('Stock inicial (unidades)'), findsOneWidget);
-    expect(find.text('Contenido (ej. 500 ml)'), findsOneWidget);
+    expect(find.text('Contenido'), findsOneWidget);
     expect(find.text('Ingredientes de la hamburguesa'), findsNothing);
     await tester.pumpWidget(const SizedBox());
   });
