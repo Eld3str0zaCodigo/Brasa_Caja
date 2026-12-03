@@ -12,6 +12,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev ca-ce
 COPY deploy/supabase-ca.crt /usr/local/share/ca-certificates/supabase.crt
 RUN update-ca-certificates
 COPY --from=web /src/build/web/ /var/www/html/
+COPY deploy/retire-flutter-worker.js /var/www/html/flutter_service_worker.js
+COPY deploy/web-cache.conf /etc/apache2/conf-available/brasa-web.conf
+RUN a2enmod headers && a2enconf brasa-web
 COPY brasa_api/ /var/www/html/brasa_api/
 COPY deploy/start.sh /usr/local/bin/brasa-start
 RUN sed -i 's/\r$//' /usr/local/bin/brasa-start && chmod +x /usr/local/bin/brasa-start
