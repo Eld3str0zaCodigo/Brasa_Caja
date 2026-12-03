@@ -789,3 +789,517 @@ private struct Sales: View {
             .onAppear { if let today = store.state?.today, let d = formatter.date(from:today) { date = d.addingTimeInterval(43200) } }
     }
 }
+
+private enum AdminSection: String, CaseIterable, Identifiable {
+    case carta = "Carta", ingredientes = "Ingredientes", stock = "Stock general", extras = "Extras", cremas = "Cremas", categorias = "Categorías"
+    var id: String { rawValue }
+    var title: String { self == .carta ? "Productos de la carta" : self == .extras ? "Precios de extras" : rawValue }
+    var icon: String {
+        switch self { case .carta: return "fork.knife"; case .ingredientes: return "list.bullet"; case .stock: return "shippingbox"; case .extras: return "plus.circle"; case .cremas: return "drop"; case .categorias: return "square.grid.2x2" }
+    }
+    var subtitle: String {
+        switch self { case .carta: return "Hamburguesas, bebidas y acompañamientos"; case .ingredientes: return "Armar recetas y elegir qué se ofrece como extra"; case .stock: return "Existencias, reposiciones y mínimos"; case .extras: return "Ajustar el recargo de los insumos en caja"; case .cremas: return "Elegir las salsas disponibles"; case .categorias: return "Organizar los filtros de caja" }
+    }
+}
+private enum Editor: Identifiable {
+    case category(Categoria?), removeCategory(Categoria), product(String, Producto?), ingredient(Insumo?,String), stock, amount(Insumo,String), remove(String,Int,String,String)
+    var id: String {
+        switch self {
+        case .category(let c): return "category-\(c?.name ?? "new")"
+        case .removeCategory(let c): return "remove-\(c.name)"
+        case .product(let c,let p): return "product-\(c)-\(p?.id ?? 0)"
+        case .ingredient(let i,let k): return "ingredient-\(k)-\(i?.id ?? 0)"
+        case .stock: return "stock-new"
+        case .amount(let i,let a): return "\(a)-\(i.id)"
+        case .remove(let a,let i,_,_): return "\(a)-\(i)"
+        }
+    }
+}
+private extension CajaStore {
+    var addons: [Opcion] { state?.addons ?? [] }
+    func addon(_ id: Int) -> Opcion? { addons.first { $0.id == id } }
+    var recipeIngredients: [Insumo] { ingredients.filter { $0.stock_only == 0 && $0.packaged == 0 && addon($0.id)?.kind != "Crema" } }
+}
+private struct Administration: View {
+    @ObservedObject var store: CajaStore
+    @State private var section: AdminSection?
+    @State private var category = ""
+    @State private var editor: Editor?
+    var currentCategory: String { store.categories.contains { $0.name == category } ? category : (store.categories.first { $0.form == "burger" }?.name ?? store.categories.first?.name ?? "") }
+    var low: [Insumo] { store.ingredients.filter { store.addon($0.id)?.kind != "Crema" && $0.available <= $0.minimum }.sorted { $0.available < $1.available } }
+    var body: some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:14) {
+                if let section {
+                    Button { self.section = nil } label: { Label("Administración",systemImage:"chevron.left") }.buttonStyle(.plain).foregroundStyle(ember)
+                    Heading(section.title)
+                    sectionContent(section)
+                } else {
+                    Heading("Administración")
+                    if !low.isEmpty {
+                        Panel {
+                            DisclosureGroup {
+                                ForEach(low) { i in
+                                    HStack {
+                                        VStack(alignment:.leading) {
+                                            Text(i.name).bold()
+                                            Text("Disponible: \(i.available) \(i.unit) · Mínimo: \(i.minimum)").font(.caption)
+                                        }; Spacer()
+                                        Button("Reponer") { editor = .amount(i,"restock") }.buttonStyle(Outline()).disabled(store.busy)
+                                    }.padding(.vertical,5)
+                                }
+                            } label: {
+                                Label("Alertas de stock (\(low.count))",systemImage:"exclamationmark.triangle.fill").font(.headline).foregroundStyle(ember)
+                            }
+                        }
+                    }
+                    ForEach(AdminSection.allCases) { item in
+                        Button { section = item } label: {
+                            Panel {
+                                HStack(spacing:14) {
+                                    Image(systemName:item.icon).font(.title2).foregroundStyle(ember).frame(width:30)
+                                    VStack(alignment:.leading,spacing:5) { Text(item.title).font(.headline); Text(item.subtitle).font(.subheadline).foregroundStyle(.secondary) }
+                                    Spacer(); Image(systemName:"chevron.right").foregroundStyle(.secondary)
+                                }
+                            }
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }.padding(16).frame(maxWidth:1000)
+        }.refreshable { await store.reload() }
+            .sheet(item:$editor) { item in
+                switch item {
+                case .category(let c): CategoryEditor(store:store,category:c)
+                case .removeCategory(let c): RemoveCategoryEditor(store:store,category:c)
+                case .product(let category,let p): ProductEditor(store:store,category:category,product:p)
+                case .ingredient(let i,let kind): IngredientEditor(store:store,item:i,kind:kind)
+                case .stock: StockEditor(store:store)
+                case .amount(let i,let a): AmountEditor(store:store,item:i,action:a)
+                case .remove(let a,let id,let title,let message): RemoveEditor(store:store,action:a,id:id,title:title,message:message)
+                }
+            }
+    }
+    @ViewBuilder private func sectionContent(_ section: AdminSection) -> some View {
+        switch section {
+        case .carta:
+            if store.categories.isEmpty { create("Crear la primera categoría",.category(nil)) }
+            else {
+                Panel {
+                    Picker("Categoría del producto",selection:Binding(get:{currentCategory},set:{category=$0})) {
+                        ForEach(store.categories) { c in Text(c.name).tag(c.name) }
+                    }.pickerStyle(.menu)
+                }
+                create("Crear producto",.product(currentCategory,nil))
+                ForEach(store.products.filter { $0.category == currentCategory }) { p in
+                    Panel {
+                        HStack {
+                            Button { editor = .product(p.category,p) } label: {
+                                HStack {
+                                    Photo(value:p.photo ?? "").frame(width:64,height:64).clipped().clipShape(RoundedRectangle(cornerRadius:10))
+                                    VStack(alignment:.leading,spacing:4) {
+                                        Text(p.name).font(.headline)
+                                        Text(money(p.price) + (p.volume.isEmpty ? "" : " · \(p.volume)")).font(.subheadline).foregroundStyle(.secondary)
+                                    }; Spacer()
+                                }
+                            }.buttonStyle(.plain)
+                            trash("removeProduct",p.id,p.name,"Dejará de aparecer en caja. Se conservarán sus ventas, pedidos y existencias.")
+                        }
+                    }
+                }
+            }
+        case .ingredientes:
+            create("Crear ingrediente",.ingredient(nil,"Ingrediente"))
+            ForEach(store.recipeIngredients) { i in
+                Panel {
+                    HStack {
+                        editRow(i.name,store.addon(i.id)?.enabled == 1 ? "Receta y extra" : "Solo receta",.ingredient(i,"Ingrediente"))
+                        trash("removeIngredient",i.id,i.name,"Se retirará de las recetas y de extras cuando no tenga reservas ni sea indispensable.")
+                    }
+                }
+            }
+        case .extras,.cremas:
+            let kind = section == .cremas ? "Crema" : "Extra"
+            Text(kind == "Crema" ? "Disponibles para todas las hamburguesas" : "En Ingredientes, activa «Ofrecer como extra». Aquí puedes cambiar su precio.").font(.subheadline)
+            if kind == "Crema" { create("Crear crema",.ingredient(nil,kind)) }
+            ForEach(store.addons.filter { $0.kind == kind && (kind == "Crema" || $0.enabled == 1) }) { addon in
+                if let i = store.ingredient(addon.id) {
+                    Panel {
+                        HStack {
+                            editRow(i.name,kind == "Crema" ? (addon.enabled == 1 ? "Disponible" : "Agotada") : money(addon.price),.ingredient(i,kind))
+                            trash(kind == "Crema" ? "removeIngredient" : "removeExtra",i.id,i.name,kind == "Crema" ? "Se retirará la crema de las opciones." : "Dejará de ofrecerse como extra. El ingrediente seguirá en recetas e inventario.")
+                        }
+                    }
+                }
+            }
+        case .categorias:
+            create("Crear categoría",.category(nil))
+            ForEach(store.categories) { c in
+                Panel {
+                    HStack {
+                        editRow(c.name,c.visible == 1 ? "Visible en caja" : "Oculta en caja",.category(c))
+                        Button { editor = .removeCategory(c) } label: { Image(systemName:"trash") }.buttonStyle(.plain).foregroundStyle(ember).disabled(store.busy).accessibilityLabel("Eliminar \(c.name)")
+                    }
+                }
+            }
+        case .stock:
+            create("Nuevo artículo de stock",.stock)
+            ForEach(store.ingredients) { i in
+                if store.addon(i.id)?.kind == "Crema" {
+                    Panel { editRow(i.name,store.addon(i.id)?.enabled == 1 ? "Crema disponible" : "Crema agotada",.ingredient(i,"Crema")) }
+                } else {
+                    Panel {
+                        VStack(alignment:.leading,spacing:9) {
+                            Text(i.name).font(.headline)
+                            Text("\(i.available) \(i.unit) disponibles · \(i.reserved) reservadas").font(.subheadline)
+                            Text("Stock físico: \(i.stock) · Mínimo: \(i.minimum)").font(.caption).foregroundStyle(.secondary)
+                            if i.available <= i.minimum {
+                                Text("Stock bajo").font(.caption.bold()).padding(7).foregroundStyle(.white).background(ember,in:Capsule())
+                            }
+                            HStack {
+                                Button("Reponer") { editor = .amount(i,"restock") }.buttonStyle(Outline())
+                                Button("Ajustar mínimo") { editor = .amount(i,"stockMinimum") }.buttonStyle(Outline())
+                            }
+                            if i.stock_only == 1 {
+                                HStack {
+                                    Button("Registrar uso") { editor = .amount(i,"stockUse") }.buttonStyle(Outline())
+                                    Button("Retirar artículo") { editor = .remove("removeStockItem",i.id,i.name,"Se conservará el historial y el saldo de \(i.stock) \(i.unit).") }.buttonStyle(Outline())
+                                }
+                            }
+                        }.disabled(store.busy)
+                    }
+                }
+            }
+        }
+    }
+    private func create(_ text:String,_ item:Editor) -> some View {
+        Button { editor = item } label: { Label(text,systemImage:"plus").frame(maxWidth:.infinity) }.buttonStyle(Primary()).disabled(store.busy)
+    }
+    private func editRow(_ title:String,_ subtitle:String,_ item:Editor) -> some View {
+        Button { editor = item } label: {
+            HStack {
+                VStack(alignment:.leading,spacing:5) { Text(title).font(.headline); Text(subtitle).font(.subheadline).foregroundStyle(.secondary) }
+                Spacer(); Image(systemName:"square.and.pencil").foregroundStyle(ember)
+            }
+        }.buttonStyle(.plain).disabled(store.busy)
+    }
+    private func trash(_ action:String,_ id:Int,_ name:String,_ detail:String) -> some View {
+        Button { editor = .remove(action,id,name,detail) } label: { Image(systemName:"trash").padding(7) }.buttonStyle(.plain).foregroundStyle(ember).disabled(store.busy).accessibilityLabel("Retirar \(name)")
+    }
+}
+private struct EditorShell<Content:View>: View {
+    @ObservedObject var store: CajaStore
+    let title: String
+    let localError: String
+    let saveTitle: String
+    let save: ()->Void
+    let content: Content
+    @Environment(\.dismiss) private var dismiss
+    init(store:CajaStore,title:String,localError:String="",saveTitle:String="Guardar",save:@escaping ()->Void,@ViewBuilder content:()->Content) {
+        self.store = store; self.title = title; self.localError = localError; self.saveTitle = saveTitle; self.save = save; self.content = content()
+    }
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment:.leading,spacing:14) {
+                    Heading(title)
+                    content
+                    if !localError.isEmpty || !store.error.isEmpty { Text(localError.isEmpty ? store.error : localError).font(.subheadline).foregroundStyle(ember) }
+                    Button(action:save) {
+                        HStack { if store.busy { ProgressView().tint(.white) }; Text(saveTitle) }.frame(maxWidth:.infinity)
+                    }.buttonStyle(Primary()).disabled(store.busy)
+                }.padding(16).frame(maxWidth:600)
+            }.background(cream).navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement:.cancellationAction) { Button("Cancelar") { dismiss() }.disabled(store.busy) } }
+        }.interactiveDismissDisabled(store.busy)
+    }
+}
+private struct LabeledField: View {
+    let label: String
+    @Binding var value: String
+    var keyboard: UIKeyboardType = .default
+    var body: some View {
+        VStack(alignment:.leading,spacing:6) {
+            Text(label).font(.subheadline.weight(.semibold))
+            TextField(label,text:$value).keyboardType(keyboard).padding(13)
+                .background(.white,in:RoundedRectangle(cornerRadius:9))
+                .overlay(RoundedRectangle(cornerRadius:9).stroke(edge))
+        }
+    }
+}
+private func cents(_ text:String) -> Int? {
+    let cleaned = text.trimmingCharacters(in:.whitespacesAndNewlines).replacingOccurrences(of:",",with:".")
+    guard cleaned.range(of:"^[0-9]{1,5}(\\.[0-9]{1,2})?$",options:.regularExpression) != nil,
+          let n = Double(cleaned), n.isFinite, n >= 0, n <= 10000 else { return nil }
+    return Int((n*100).rounded())
+}
+private func amount(_ text:String,minimum:Int=0,maxValue:Int=9999) -> Int? {
+    guard let n = Int(text.trimmingCharacters(in:.whitespacesAndNewlines)), n >= minimum, n <= maxValue else { return nil }
+    return n
+}
+private struct CategoryEditor: View {
+    @ObservedObject var store: CajaStore
+    let category: Categoria?
+    @State private var name: String
+    @State private var visible: Bool
+    @State private var error = ""
+    @Environment(\.dismiss) private var dismiss
+    init(store:CajaStore,category:Categoria?) {
+        self.store=store; self.category=category
+        _name=State(initialValue:category?.name ?? ""); _visible=State(initialValue:category?.visible != 0)
+    }
+    var body: some View {
+        EditorShell(store:store,title:category == nil ? "Crear categoría" : "Editar categoría",localError:error,save:submit) {
+            LabeledField(label:"Nombre",value:$name)
+            Panel { Toggle("Mostrar en caja",isOn:$visible) }
+        }
+    }
+    private func submit() {
+        let clean=name.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.count<=32 else { error="Escribe un nombre válido (máximo 32 caracteres)."; return }
+        error=""
+        var body:[String:Any]=["name":clean,"visible":visible]
+        if let category { body["old"]=category.name }
+        Task { if await store.mutate("category",body) { dismiss() } }
+    }
+}
+private struct RemoveCategoryEditor: View {
+    @ObservedObject var store: CajaStore
+    let category: Categoria
+    @State private var retire = false
+    @State private var destination = ""
+    @State private var error = ""
+    @Environment(\.dismiss) private var dismiss
+    var affected:[Producto] { store.products.filter { $0.category == category.name } }
+    var body: some View {
+        EditorShell(store:store,title:"¿Eliminar \(category.name)?",localError:error,saveTitle:affected.isEmpty ? "Eliminar categoría" : retire ? "Retirar productos y eliminar" : "Mover y eliminar",save:submit) {
+            Panel {
+                VStack(alignment:.leading,spacing:12) {
+                    if affected.isEmpty { Text("La categoría está vacía.") }
+                    else {
+                        Text(affected.map(\.name).joined(separator:", "))
+                        Toggle("Retirar estos productos de la carta",isOn:$retire)
+                        Text("Los pedidos y ventas se conservan.").font(.caption)
+                        if !retire {
+                            Picker("Mover productos a",selection:$destination) {
+                                Text("Elige categoría").tag("")
+                                ForEach(store.categories.filter { $0.name != category.name }) { c in Text(c.name).tag(c.name) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    private func submit() {
+        guard affected.isEmpty || retire || store.categories.contains(where:{$0.name==destination && $0.name != category.name}) else { error="Elige otra categoría o retira los productos."; return }
+        var body:[String:Any]=["name":category.name,"products":affected.map(\.id).sorted()]
+        if retire { body["retire_products"]=true } else if !destination.isEmpty { body["destination"]=destination }
+        error=""
+        Task { if await store.mutate("removeCategory",body) { dismiss() } }
+    }
+}
+private struct RemoveEditor: View {
+    @ObservedObject var store:CajaStore
+    let action:String
+    let id:Int
+    let title:String
+    let message:String
+    @Environment(\.dismiss) private var dismiss
+    var body:some View {
+        EditorShell(store:store,title:"¿Retirar \(title)?",saveTitle:"Retirar",save:{ Task { if await store.mutate(action,["id":id]) { dismiss() } } }) {
+            Panel { Text(message) }
+        }
+    }
+}
+private struct AmountEditor: View {
+    @ObservedObject var store:CajaStore
+    let item:Insumo
+    let action:String
+    @State private var value:String
+    @State private var error=""
+    @Environment(\.dismiss) private var dismiss
+    init(store:CajaStore,item:Insumo,action:String) {
+        self.store=store; self.item=item; self.action=action
+        _value=State(initialValue:action == "stockMinimum" ? String(item.minimum) : "1")
+    }
+    var body:some View {
+        EditorShell(store:store,title:(action == "stockMinimum" ? "Stock mínimo" : action == "stockUse" ? "Registrar uso" : "Reponer")+" · "+item.name,localError:error,save:submit) {
+            Panel { Text("Disponible: \(item.available) \(item.unit)") }
+            LabeledField(label:action == "stockMinimum" ? "Mínimo" : "Cantidad",value:$value,keyboard:.numberPad)
+        }
+    }
+    private func submit() {
+        guard let n=amount(value,minimum:action == "stockMinimum" ? 0 : 1) else { error="Ingresa una cantidad válida."; return }
+        error=""
+        let field=action == "stockMinimum" ? "minimum" : "qty"
+        Task { if await store.mutate(action,["id":item.id,field:n]) { dismiss() } }
+    }
+}
+private struct StockEditor: View {
+    @ObservedObject var store:CajaStore
+    @State private var name="",unit="unidades",stock="0",minimum="0",error=""
+    @Environment(\.dismiss) private var dismiss
+    var body:some View {
+        EditorShell(store:store,title:"Nuevo artículo de stock",localError:error,save:submit) {
+            LabeledField(label:"Nombre",value:$name)
+            LabeledField(label:"Unidad",value:$unit)
+            LabeledField(label:"Stock inicial",value:$stock,keyboard:.numberPad)
+            LabeledField(label:"Mínimo",value:$minimum,keyboard:.numberPad)
+        }
+    }
+    private func submit() {
+        guard !name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,!unit.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              let qty=amount(stock),let min=amount(minimum) else { error="Completa los campos. Usa cantidades entre 0 y 9999.";return }
+        error=""
+        Task { if await store.mutate("stockItem",["name":name,"unit":unit,"stock":qty,"minimum":min]) { dismiss() } }
+    }
+}
+private struct IngredientEditor: View {
+    @ObservedObject var store:CajaStore
+    let item:Insumo?
+    let kind:String
+    @State private var name:String,unit:String,stock="0",discount:String,fee:String,newFee:String
+    @State private var enabled:Bool,asExtra:Bool,allBurgers:Bool
+    @State private var error=""
+    @Environment(\.dismiss) private var dismiss
+    init(store:CajaStore,item:Insumo?,kind:String) {
+        self.store=store;self.item=item;self.kind=kind
+        let addon=item.flatMap { store.addon($0.id) }
+        _name=State(initialValue:item?.name ?? "")
+        _unit=State(initialValue:item?.unit ?? "porciones")
+        _discount=State(initialValue:String(format:"%.2f",Double(item?.deduction ?? 0)/100))
+        _fee=State(initialValue:String(format:"%.2f",Double(addon?.price ?? 0)/100))
+        _newFee=State(initialValue:addon == nil ? "" : String(format:"%.2f",Double(addon?.price ?? 0)/100))
+        _enabled=State(initialValue:addon?.enabled != 0)
+        _asExtra=State(initialValue:addon?.kind == "Extra" && addon?.enabled == 1)
+        _allBurgers=State(initialValue:item?.burger_default == 1)
+    }
+    var body:some View {
+        EditorShell(store:store,title:"\(item == nil ? "Crear" : "Editar") \(kind.lowercased())",localError:error,save:submit) {
+            LabeledField(label:"Nombre",value:$name)
+            if kind == "Crema" { Panel { Toggle("Disponible en hamburguesas",isOn:$enabled) } }
+            else if kind == "Extra" { LabeledField(label:"Precio del extra",value:$fee,keyboard:.decimalPad) }
+            else {
+                LabeledField(label:"Unidad",value:$unit)
+                LabeledField(label:"Descuento al retirar una unidad",value:$discount,keyboard:.decimalPad)
+                Panel {
+                    VStack(alignment:.leading,spacing:12) {
+                        Toggle("Ofrecer como extra",isOn:$asExtra)
+                        Toggle("Incluir en todas las hamburguesas",isOn:$allBurgers)
+                        Text("Añade una unidad a las recetas actuales y la sugiere en las nuevas. Al desmarcar, las recetas actuales conservan el ingrediente.").font(.caption)
+                    }
+                }
+                if asExtra { LabeledField(label:"Precio como extra (opcional)",value:$newFee,keyboard:.decimalPad) }
+            }
+            if item == nil && kind != "Crema" { LabeledField(label:"Stock inicial",value:$stock,keyboard:.numberPad) }
+        }
+    }
+    private func submit() {
+        guard !name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,!unit.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              let qty=amount(stock),let d=cents(discount) else { error="Revisa el nombre, unidad, descuento y stock.";return }
+        var body:[String:Any]=["name":name,"unit":unit,"stock":qty,"deduction":kind == "Crema" ? 0 : d]
+        if let item { body["id"]=item.id } else { body["minimum"]=0 }
+        if kind == "Ingrediente" {
+            body["as_extra"]=asExtra;body["all_burgers"]=allBurgers
+            if asExtra && !newFee.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+                guard let f=cents(newFee) else { error="Ingresa un precio válido para el extra.";return }
+                body["fee"]=f
+            }
+        } else {
+            guard let f=cents(fee) else { error="Ingresa un precio válido.";return }
+            body["kind"]=kind;body["fee"]=kind == "Crema" ? 0 : f;body["enabled"]=enabled
+        }
+        error=""
+        Task { if await store.mutate("ingredient",body) { dismiss() } }
+    }
+}
+private struct ProductEditor: View {
+    @ObservedObject var store:CajaStore
+    let product:Producto?
+    @State private var category:String,form:String,name:String,price:String,photo:String,volume:String,temperature:String,stock="0"
+    @State private var recipe:[Int:Int]
+    @State private var selectedPhoto:PhotosPickerItem?
+    @State private var error=""
+    @State private var loadingPhoto=false
+    @Environment(\.dismiss) private var dismiss
+    init(store:CajaStore,category:String,product:Producto?) {
+        self.store=store;self.product=product
+        _category=State(initialValue:category)
+        _form=State(initialValue:product?.form ?? store.categories.first { $0.name == category }?.form ?? "unit")
+        _name=State(initialValue:product?.name ?? "")
+        _price=State(initialValue:product.map { String(format:"%.2f",Double($0.price)/100) } ?? "")
+        _photo=State(initialValue:product?.photo ?? "")
+        _volume=State(initialValue:product?.volume ?? "")
+        _temperature=State(initialValue:product?.temperature ?? "Ambas")
+        _recipe=State(initialValue:product.map { p in Dictionary(uniqueKeysWithValues:store.recipe(p.id).map { ($0.ingredient_id,$0.qty) }) } ?? Dictionary(uniqueKeysWithValues:store.recipeIngredients.filter { $0.burger_default == 1 }.map { ($0.id,1) }))
+    }
+    var body:some View {
+        EditorShell(store:store,title:product == nil ? "Crear producto" : "Editar producto",localError:error,save:submit) {
+            Panel {
+                VStack(alignment:.leading,spacing:10) {
+                    Picker("Categoría de caja",selection:$category) { ForEach(store.categories) { c in Text(c.name).tag(c.name) } }
+                    if product == nil {
+                        Picker("Tipo de producto",selection:$form) {
+                            Text("Hamburguesa").tag("burger");Text("Bebida").tag("drink");Text("Acompañamiento").tag("side");Text("Otro producto por unidad").tag("unit")
+                        }
+                    }
+                }
+            }
+            LabeledField(label:"Nombre",value:$name)
+            LabeledField(label:"Precio",value:$price,keyboard:.decimalPad)
+            if form == "drink" {
+                LabeledField(label:"Contenido (ej. 500 ml o 12 oz)",value:$volume)
+                Panel { Picker("Temperatura disponible",selection:$temperature) { ForEach(["Ambas","Helada","Sin helar"],id:\.self) { Text($0).tag($0) } } }
+            }
+            if form != "burger" && product == nil { LabeledField(label:"Stock inicial (unidades)",value:$stock,keyboard:.numberPad) }
+            if form == "burger" {
+                Panel {
+                    VStack(alignment:.leading,spacing:12) {
+                        Text("Ingredientes de la hamburguesa").font(.headline)
+                        ForEach(store.recipeIngredients) { i in
+                            Toggle(i.name,isOn:Binding(get:{recipe[i.id] != nil},set:{ if $0 {recipe[i.id]=1} else {recipe.removeValue(forKey:i.id)} }))
+                            if recipe[i.id] != nil {
+                                Stepper("Cantidad: \(recipe[i.id,default:1])",value:Binding(get:{recipe[i.id,default:1]},set:{recipe[i.id]=$0}),in:1...999)
+                            }
+                        }
+                    }
+                }
+            }
+            if !photo.isEmpty {
+                GeometryReader { g in Photo(value:photo).frame(width:g.size.width,height:g.size.height).clipped() }.frame(height:160).clipShape(RoundedRectangle(cornerRadius:12))
+            }
+            PhotosPicker(selection:$selectedPhoto,matching:.images) { Label(photo.isEmpty ? "Elegir foto" : "Cambiar foto",systemImage:"photo.badge.plus") }.buttonStyle(Outline())
+            if loadingPhoto { ProgressView("Preparando fotografía…") }
+            if !photo.isEmpty { Button("Quitar foto") { photo="" }.buttonStyle(Outline()) }
+        }.onChange(of:selectedPhoto) { item in
+            guard let item else { return }
+            loadingPhoto=true
+            Task {
+                defer { loadingPhoto=false }
+                do {
+                    guard let data=try await item.loadTransferable(type:Data.self),let image=UIImage(data:data) else { error="No se pudo abrir la imagen.";return }
+                    let size=image.size
+                    let scale=min(1,1200/max(size.width,size.height))
+                    let format=UIGraphicsImageRendererFormat();format.scale=1
+                    let resized=UIGraphicsImageRenderer(size:CGSize(width:max(1,size.width*scale),height:max(1,size.height*scale)),format:format).image { _ in image.draw(in:CGRect(x:0,y:0,width:max(1,size.width*scale),height:max(1,size.height*scale))) }
+                    guard let jpeg=resized.jpegData(compressionQuality:0.75),jpeg.count<=1_000_000 else { error="La foto supera 1 MB.";return }
+                    photo="data:image/jpeg;base64,"+jpeg.base64EncodedString();error=""
+                } catch { self.error=error.localizedDescription }
+            }
+        }
+    }
+    private func submit() {
+        guard !loadingPhoto,!name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,let p=cents(price),p>0,let qty=amount(stock),store.categories.contains(where:{$0.name==category}) else { error="Revisa nombre, precio, categoría, foto y stock.";return }
+        guard form != "burger" || !recipe.isEmpty else { error="Selecciona al menos un ingrediente.";return }
+        let content=volume.trimmingCharacters(in:.whitespacesAndNewlines)
+        if form == "drink" {
+            let valid=content.range(of:"^[0-9]+([.,][0-9]+)?\\s*(ml|oz)$",options:[.regularExpression,.caseInsensitive]) != nil
+            let number=Double(content.lowercased().replacingOccurrences(of:"ml",with:"").replacingOccurrences(of:"oz",with:"").trimmingCharacters(in:.whitespaces).replacingOccurrences(of:",",with:"."))
+            guard (valid && (number ?? 0)>0) || (product?.volume == content && !content.isEmpty) else { error="Indica un contenido mayor que cero en ml u oz.";return }
+        }
+        var body:[String:Any]=["name":name,"category":category,"form":form,"price":p,"photo":photo,"stock":qty,"volume":form == "drink" ? content : "","temperature":form == "drink" ? temperature : "Ambas","recipe":recipe.keys.sorted().map { ["id":$0,"qty":recipe[$0,default:1]] }]
+        if let product { body["id"]=product.id }
+        error=""
+        Task { if await store.mutate("product",body) { dismiss() } }
+    }
+}
