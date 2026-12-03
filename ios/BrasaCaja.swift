@@ -85,6 +85,7 @@ struct Cliente {
 struct Comanda: Identifiable {
     let id = UUID()
     let product: Int
+    var slot: UUID? = nil
     var removed: Set<Int> = []
     var options: [Int:Int] = [:]
     var temperature = ""
@@ -99,6 +100,7 @@ struct Comanda: Identifiable {
     @Published var message = ""
     @Published var cart: [Comanda] = []
     private var fetching = false
+    private var revision = 0
     private var pending: [String:String] = [:]
     var products: [Producto] { state?.products ?? [] }
     var ingredients: [Insumo] { state?.ingredients ?? [] }
@@ -141,15 +143,18 @@ struct Comanda: Identifiable {
         return result
     }
     func shortages(_ lines: [Comanda]) -> [String] {
-        demand(lines).keys.sorted().compactMap { id in
-            let required = demand(lines)[id] ?? 0
+        let requiredByIngredient = demand(lines)
+        return requiredByIngredient.keys.sorted().compactMap { id in
+            let required = requiredByIngredient[id] ?? 0
             guard let i = ingredient(id), required > i.available else { return nil }
             return "\(i.name): se necesitan \(required), quedan \(max(0,i.available))."
         }
     }
     func valid(_ line: Comanda) -> Bool {
         guard let p = product(line.product), visible.contains(where: { $0.id == p.id }) else { return false }
-        if p.form == "drink" && !["Helada","Sin helar"].contains(line.temperature) { return false }
+        if p.form == "drink" && (!["Helada","Sin helar"].contains(line.temperature) || (p.temperature != "Ambas" && p.temperature != line.temperature)) { return false }
+        if !line.removed.isSubset(of:Set(recipe(p.id).map(\.ingredient_id))) { return false }
+        if !Set(line.options.filter { $0.value > 0 }.keys).isSubset(of:Set(options(p.id).map(\.id))) { return false }
         return recipe(p.id).contains { !line.removed.contains($0.ingredient_id) } ||
             options(p.id).contains { $0.kind != "Crema" && (line.options[$0.id] ?? 0) > 0 }
     }
@@ -174,17 +179,18 @@ struct Comanda: Identifiable {
     func reload() async {
         guard let s = session, !fetching, !busy else { return }
         fetching = true
+        let generation = revision
         defer { fetching = false }
         do {
             let old = Dictionary(uniqueKeysWithValues: cart.map { ($0.id, label($0) + "|" + String(price($0))) })
             let next: Estado = try await api.solicitar("state", token: s.token)
-            guard session?.token == s.token, !busy else { return }
+            guard session?.token == s.token, !busy, revision == generation else { return }
             state = next
             let count = cart.count
             cart.removeAll { !valid($0) || old[$0.id] != label($0) + "|" + String(price($0)) }
             if cart.count != count { message = "Cambió la carta. Vuelve a seleccionar las unidades afectadas." }
             error = ""
-        } catch { handle(error) }
+        } catch { if session?.token == s.token && revision == generation { handle(error) } }
     }
     private func handle(_ e: Error) {
         error = e.localizedDescription
@@ -193,6 +199,7 @@ struct Comanda: Identifiable {
     @discardableResult func mutate(_ action: String, _ payload: [String:Any]) async -> Bool {
         guard let s = session, !busy else { return false }
         busy = true
+        revision += 1
         error = ""; message = ""
         defer { busy = false }
         do {
@@ -224,7 +231,7 @@ struct Comanda: Identifiable {
     }
     func logout() async {
         guard let s = session, !busy else { return }
-        busy = true; defer { busy = false }
+        busy = true; revision += 1; defer { busy = false }
         do {
             let _: Mensaje = try await api.solicitar("logout", token: s.token, datos: [:])
             session = nil; state = nil; cart = []; pending = [:]; error = ""; message = ""
@@ -418,11 +425,11 @@ private struct Workspace: View {
                         }
                         if store.state == nil { Spacer(); ProgressView(); Spacer() }
                         else {
-                            switch tab {
-                            case .caja: Register(store:store)
-                            case .cocina: Kitchen(store:store,role:session.role,stage:$stage)
-                            case .admin: Administration(store:store)
-                            case .ventas: Sales(store:store)
+                            ZStack {
+                                if allowed.contains(.caja) { Register(store:store).opacity(tab == .caja ? 1 : 0).allowsHitTesting(tab == .caja).accessibilityHidden(tab != .caja) }
+                                if allowed.contains(.cocina) { Kitchen(store:store,role:session.role,stage:$stage).opacity(tab == .cocina ? 1 : 0).allowsHitTesting(tab == .cocina).accessibilityHidden(tab != .cocina) }
+                                if allowed.contains(.admin) { Administration(store:store).opacity(tab == .admin ? 1 : 0).allowsHitTesting(tab == .admin).accessibilityHidden(tab != .admin) }
+                                if allowed.contains(.ventas) { Sales(store:store).opacity(tab == .ventas ? 1 : 0).allowsHitTesting(tab == .ventas).accessibilityHidden(tab != .ventas) }
                             }
                         }
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
@@ -478,30 +485,46 @@ private struct Chips: View {
         }
     }
 }
+private struct DraftSlot: Identifiable {
+    let id = UUID()
+    let category: String
+}
+private struct UnitSelection: Identifiable {
+    let id = UUID()
+    let slot: DraftSlot
+    let product: Producto
+    let existing: Comanda?
+}
 private struct Register: View {
     @ObservedObject var store: CajaStore
     @State private var started = false
-    @State private var category = "Todo"
-    @State private var chosen: Producto?
+    @State private var paused = false
+    @State private var chosen: UnitSelection?
     @State private var checkout = false
     @State private var counts: [String:Int] = [:]
-    @State private var slots: [String] = []
-    @State private var step = 0
+    @State private var slots: [DraftSlot] = []
+    @State private var expanded: UUID?
     @State private var cancel = false
+    @State private var customer = ""
+    @State private var channel = "Salón"
+    @State private var note = ""
     var active: [Categoria] { store.categories.filter { c in c.visible == 1 && store.visible.contains { $0.category == c.name } } }
+    private var complete: Bool { !slots.isEmpty && slots.allSatisfy { slot in store.cart.contains { $0.slot == slot.id } } }
     var body: some View {
         VStack(spacing:0) {
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
                     Heading("Caja")
-                    if !started && store.cart.isEmpty {
+                    if paused {
+                        Button { paused = false } label: { Label("Continuar pedido",systemImage:"square.and.pencil").frame(maxWidth:.infinity) }.buttonStyle(Primary())
+                    } else if !started {
                         VStack(alignment:.leading,spacing:12) {
                             Image(systemName:"receipt").font(.system(size:34)).foregroundStyle(Color(red:1,green:0.68,blue:0.49))
                             Text("Tomar un pedido").font(.system(size:26,weight:.bold)).foregroundStyle(.white)
                             Text("Anota las cantidades y prepara cada unidad con las indicaciones del cliente.").foregroundStyle(.white.opacity(0.8))
-                            Button { started = true; slots = []; counts = [:]; step = 0 } label: { Label("Nuevo pedido",systemImage:"plus") }.buttonStyle(Primary())
+                            Button { started = true; counts = [:] } label: { Label("Nuevo pedido",systemImage:"plus") }.buttonStyle(Primary())
                         }.padding(24).frame(maxWidth:.infinity,alignment:.leading).background(ink,in:RoundedRectangle(cornerRadius:20))
-                    } else if slots.isEmpty && store.cart.isEmpty {
+                    } else if slots.isEmpty {
                         Panel {
                             VStack(alignment:.leading,spacing:14) {
                                 Text("Nuevo pedido").font(.title2.bold())
@@ -514,73 +537,90 @@ private struct Register: View {
                                     Divider()
                                 }
                                 Button {
-                                    slots = active.flatMap { Array(repeating:$0.name,count:counts[$0.name,default:0]) }; step = 0
-                                    category = slots.first ?? "Todo"
-                                } label: { Text("Continuar").frame(maxWidth:.infinity) }.buttonStyle(Primary()).disabled(counts.values.reduce(0,+) == 0).opacity(counts.values.reduce(0,+) == 0 ? 0.5 : 1)
-                                Button("Cancelar") { started = false }.buttonStyle(Outline())
+                                    slots = active.flatMap { c in (0..<counts[c.name,default:0]).map { _ in DraftSlot(category:c.name) } }
+                                    expanded=slots.first?.id
+                                } label: { Text("Empezar pedido (\(counts.values.reduce(0,+)))").frame(maxWidth:.infinity) }.buttonStyle(Primary()).disabled(counts.values.reduce(0,+) == 0).opacity(counts.values.reduce(0,+) == 0 ? 0.5 : 1)
+                                Button("Volver") { started = false }.buttonStyle(Outline())
                             }
                         }
                     } else {
-                        if step < slots.count {
-                            Panel {
-                                VStack(alignment:.leading,spacing:6) {
-                                    Text("Unidad \(step+1) de \(slots.count)").font(.headline)
-                                    Text("Elige un producto de \(slots[step])").font(.subheadline)
-                                    ProgressView(value:Double(step),total:Double(slots.count)).tint(ember)
-                                }
-                            }
-                            LazyVGrid(columns:[GridItem(.adaptive(minimum:150),spacing:12)],spacing:12) {
-                                ForEach(store.visible.filter { $0.category == slots[step] }) { p in
-                                    Button { chosen = p } label: { ProductCard(p:p) }.buttonStyle(.plain)
-                                }
-                            }
+                        ForEach(slots) { slot in
+                            let index = slots.firstIndex { $0.id == slot.id } ?? 0
+                            slotPanel(slot,index:index)
                         }
-                        if !store.cart.isEmpty {
-                            Panel {
-                                VStack(alignment:.leading,spacing:10) {
-                                    Text("Tu comanda").font(.headline)
-                                    ForEach(store.cart) { line in
-                                        HStack(alignment:.top) {
-                                            VStack(alignment:.leading,spacing:4) {
-                                                Text(store.product(line.product)?.name ?? "Producto").bold()
-                                                Text(store.label(line)).font(.caption)
-                                                Text(money(store.price(line)*line.qty)).font(.subheadline).foregroundStyle(ember)
-                                            }; Spacer()
-                                            Button(role:.destructive) {
-                                                if let index = store.cart.firstIndex(where: { $0.id == line.id }) {
-                                                    store.cart.remove(at:index)
-                                                    if index < slots.count { slots.remove(at:index); step = max(0,step-1) }
-                                                    if slots.isEmpty { started = false }
-                                                }
-                                            } label: { Image(systemName:"trash") }.buttonStyle(.plain).foregroundStyle(ember)
-                                        }
-                                        Divider()
-                                    }
-                                }
-                            }
+                        HStack {
+                            Button("Pausar pedido") { paused = true }.buttonStyle(Outline())
+                            Button("Descartar pedido") { cancel = true }.buttonStyle(Outline())
                         }
-                        Button("Cancelar pedido") { cancel = true }.buttonStyle(Outline())
                     }
                 }.padding(16).frame(maxWidth:1000)
             }.refreshable { await store.reload() }
-            if !store.cart.isEmpty {
+            if !paused && !slots.isEmpty {
                 Button { checkout = true } label: {
                     Label("Ver comanda (\(store.cart.count))    ·    \(money(store.total))",systemImage:"bag").frame(maxWidth:.infinity)
-                }.buttonStyle(Primary()).padding(12)
-                    .disabled(step < slots.count || store.busy || store.cart.count != slots.count)
-                    .opacity(step < slots.count || store.cart.count != slots.count ? 0.5 : 1)
+                }.buttonStyle(Primary()).padding(12).disabled(!complete || store.busy).opacity(complete ? 1 : 0.5)
             }
-        }.sheet(item:$chosen) { product in Customize(store:store,product:product) { line in store.cart.append(line); step += 1 } }
-            .sheet(isPresented:$checkout) {
-                Checkout(store:store) { started = false; counts = [:]; slots = []; step = 0; checkout = false }
+        }.sheet(item:$chosen) { selection in
+            Customize(store:store,product:selection.product,initial:selection.existing) { line in
+                var l=line; l.slot=selection.slot.id
+                store.cart.removeAll { $0.slot==selection.slot.id }
+                store.cart.append(l)
+                sortCart()
+                expanded=slots.first { slot in !store.cart.contains { $0.slot == slot.id } }?.id
             }
-            .confirmationDialog("¿Cancelar este pedido?",isPresented:$cancel,titleVisibility:.visible) {
-                Button("Descartar comanda",role:.destructive) { store.cart = []; started = false; slots = []; counts = [:]; step = 0 }
-                Button("Continuar pedido",role:.cancel) {}
+        }.sheet(isPresented:$checkout) {
+            Checkout(store:store,complete:{ clear(); checkout=false },customer:$customer,channel:$channel,note:$note)
+        }.confirmationDialog("¿Descartar este pedido?",isPresented:$cancel,titleVisibility:.visible) {
+            Button("Descartar",role:.destructive) { clear() }
+            Button("Volver",role:.cancel) {}
+        }.onChange(of:active.map(\.name)) { names in
+            let invalid=Set(slots.filter { !names.contains($0.category) }.map(\.id))
+            if !invalid.isEmpty {
+                slots.removeAll { invalid.contains($0.id) }
+                store.cart.removeAll { $0.slot.map { invalid.contains($0) } ?? false }
+                counts=counts.filter { names.contains($0.key) }
+                expanded=slots.first { slot in !store.cart.contains { $0.slot==slot.id } }?.id
+                store.message="Una categoría cambió. Revisa las unidades del pedido."
             }
-            .onChange(of:store.cart.count) { n in
-                if n < step { step = n }
+        }
+    }
+    private func slotPanel(_ slot:DraftSlot,index:Int)->some View {
+        let current=store.cart.first { $0.slot == slot.id }
+        return Panel {
+            VStack(alignment:.leading,spacing:10) {
+                Button { expanded = expanded == slot.id ? nil : slot.id } label: {
+                    HStack {
+                        Text("\(index+1)").font(.headline).frame(width:36,height:36).foregroundStyle(.white).background(ink,in:Circle())
+                        VStack(alignment:.leading,spacing:4) {
+                            Text(current.flatMap { store.product($0.product)?.name } ?? slot.category).font(.headline)
+                            if let current { Text(store.label(current)+" · "+money(store.price(current))).font(.caption).foregroundStyle(.secondary) }
+                            else { Text("Por elegir").font(.caption).foregroundStyle(.secondary) }
+                        }
+                        Spacer(); Image(systemName:expanded == slot.id ? "chevron.up" : "square.and.pencil").foregroundStyle(ember)
+                    }
+                }.buttonStyle(.plain)
+                if expanded==slot.id {
+                    LazyVGrid(columns:[GridItem(.adaptive(minimum:145),spacing:10)],spacing:10) {
+                        ForEach(store.visible.filter { $0.category==slot.category }) { p in
+                            Button { chosen=UnitSelection(slot:slot,product:p,existing:current?.product==p.id ? current : nil) } label: { ProductCard(p:p) }.buttonStyle(.plain)
+                        }
+                    }
+                    Button { remove(slot) } label: { Label("Quitar esta unidad",systemImage:"cart.badge.minus") }.buttonStyle(Outline())
+                }
             }
+        }
+    }
+    private func sortCart() {
+        let indices=Dictionary(uniqueKeysWithValues:slots.enumerated().map { ($0.element.id,$0.offset) })
+        store.cart.sort { ($0.slot.flatMap { indices[$0] } ?? Int.max) < ($1.slot.flatMap { indices[$0] } ?? Int.max) }
+    }
+    private func remove(_ slot:DraftSlot) {
+        slots.removeAll { $0.id==slot.id }; store.cart.removeAll { $0.slot==slot.id }
+        counts[slot.category]=max(0,counts[slot.category,default:0]-1)
+        expanded=slots.first { s in !store.cart.contains { $0.slot==s.id } }?.id
+    }
+    private func clear() {
+        store.cart=[]; started=false; paused=false; slots=[]; counts=[:]; expanded=nil; customer=""; note=""; channel="Salón"
     }
 }
 private struct ProductCard: View {
@@ -603,10 +643,10 @@ private struct Customize: View {
     let add: (Comanda)->Void
     @Environment(\.dismiss) private var dismiss
     @State private var line: Comanda
-    init(store:CajaStore,product:Producto,add:@escaping (Comanda)->Void) {
+    init(store:CajaStore,product:Producto,initial:Comanda? = nil,add:@escaping (Comanda)->Void) {
         self.store = store; self.product = product; self.add = add
-        var l = Comanda(product:product.id)
-        if product.form == "drink" && product.temperature != "Ambas" { l.temperature = product.temperature }
+        var l = initial ?? Comanda(product:product.id)
+        if initial == nil && product.form == "drink" { l.temperature = product.temperature == "Ambas" ? "Helada" : product.temperature }
         _line = State(initialValue:l)
     }
     var body: some View {
@@ -654,7 +694,7 @@ private struct Customize: View {
                             }
                         }
                     }
-                    let shortages = store.shortages(store.cart+[line])
+                    let shortages = store.shortages(store.cart.filter { $0.id != line.id }+[line])
                     if !shortages.isEmpty {
                         Panel { VStack(alignment:.leading) { Text("Falta stock").bold().foregroundStyle(ember); ForEach(shortages,id:\.self) { Text($0) } } }
                     }
@@ -673,9 +713,9 @@ private struct Checkout: View {
     @ObservedObject var store: CajaStore
     let complete: ()->Void
     @Environment(\.dismiss) private var dismiss
-    @State private var customer = ""
-    @State private var channel = "Salón"
-    @State private var note = ""
+    @Binding var customer: String
+    @Binding var channel: String
+    @Binding var note: String
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -1137,7 +1177,11 @@ private struct AmountEditor: View {
 }
 private struct StockEditor: View {
     @ObservedObject var store:CajaStore
-    @State private var name="",unit="unidades",stock="0",minimum="0",error=""
+    @State private var name=""
+    @State private var unit="unidades"
+    @State private var stock="0"
+    @State private var minimum="0"
+    @State private var error=""
     @Environment(\.dismiss) private var dismiss
     var body:some View {
         EditorShell(store:store,title:"Nuevo artículo de stock",localError:error,save:submit) {
@@ -1158,8 +1202,15 @@ private struct IngredientEditor: View {
     @ObservedObject var store:CajaStore
     let item:Insumo?
     let kind:String
-    @State private var name:String,unit:String,stock="0",discount:String,fee:String,newFee:String
-    @State private var enabled:Bool,asExtra:Bool,allBurgers:Bool
+    @State private var name:String
+    @State private var unit:String
+    @State private var stock="0"
+    @State private var discount:String
+    @State private var fee:String
+    @State private var newFee:String
+    @State private var enabled:Bool
+    @State private var asExtra:Bool
+    @State private var allBurgers:Bool
     @State private var error=""
     @Environment(\.dismiss) private var dismiss
     init(store:CajaStore,item:Insumo?,kind:String) {
@@ -1216,7 +1267,14 @@ private struct IngredientEditor: View {
 private struct ProductEditor: View {
     @ObservedObject var store:CajaStore
     let product:Producto?
-    @State private var category:String,form:String,name:String,price:String,photo:String,volume:String,temperature:String,stock="0"
+    @State private var category:String
+    @State private var form:String
+    @State private var name:String
+    @State private var price:String
+    @State private var photo:String
+    @State private var volume:String
+    @State private var temperature:String
+    @State private var stock="0"
     @State private var recipe:[Int:Int]
     @State private var selectedPhoto:PhotosPickerItem?
     @State private var error=""
