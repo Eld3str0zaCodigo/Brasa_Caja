@@ -55,15 +55,13 @@ class _LoginState extends State<Login> {
   final feedback = FormFeedback();
   final api = Api(),
       user = TextEditingController(text: 'caja'),
-      password = TextEditingController(),
-      url = TextEditingController(text: Api.defaultUrl);
-  bool busy = false, visible = false, configure = false;
+      password = TextEditingController();
+  bool busy = false, visible = false;
   String area = 'caja', error = '';
   @override
   void dispose() {
     user.dispose();
     password.dispose();
-    url.dispose();
     super.dispose();
   }
 
@@ -72,10 +70,6 @@ class _LoginState extends State<Login> {
     if (!feedback.check(setState, {
       'Usuario': user.text.trim().isEmpty ? 'Ingresa tu usuario.' : null,
       'Contraseña': password.text.isEmpty ? 'Ingresa tu contraseña.' : null,
-      'URL de la API':
-          configure && url.text.trim().isEmpty
-              ? 'Ingresa la dirección de la API.'
-              : null,
     })) {
       return;
     }
@@ -84,7 +78,6 @@ class _LoginState extends State<Login> {
       error = '';
     });
     try {
-      api.url = url.text.trim();
       final result = await api.call('login', {
         'user': user.text.trim(),
         'password': password.text,
@@ -312,25 +305,6 @@ class _LoginState extends State<Login> {
                             : 'Ingresar a ${area == 'admin' ? 'administración' : area}',
                       ),
                     ),
-                    TextButton.icon(
-                      onPressed:
-                          busy
-                              ? null
-                              : () => setState(() => configure = !configure),
-                      icon: const Icon(Icons.settings_ethernet, size: 18),
-                      label: const Text('Conexión con el servidor'),
-                    ),
-                    if (configure)
-                      TextField(
-                        key: feedback.anchor('URL de la API'),
-                        controller: url,
-                        keyboardType: TextInputType.url,
-                        decoration: InputDecoration(
-                          errorText: feedback.error('URL de la API'),
-                          labelText: 'URL de la API',
-                          hintText: 'http://servidor/brasa_api/index.php',
-                        ),
-                      ),
                   ],
                 ),
               ),

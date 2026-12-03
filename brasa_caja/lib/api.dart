@@ -37,8 +37,7 @@ class Api {
       return 'http://localhost/brasa_api/index.php';
     }
     if (kIsWeb) return Uri.base.resolve('/brasa_api/index.php').toString();
-    if (defaultTargetPlatform == TargetPlatform.android) return 'http://192.168.1.38/brasa_api/index.php';
-    return 'http://192.168.1.38/brasa_api/index.php';
+    return 'https://brasa-caja.onrender.com/brasa_api/index.php';
   }
 
   String url = defaultUrl, token = '';

@@ -68,7 +68,7 @@ struct PanelWeb: UIViewRepresentable {
     var body: some Scene { WindowGroup { Principal() } }
 }
 struct Principal: View {
-    @AppStorage("servidor") var servidor = "https://brasa-caja.onrender.com"
+    private let servidor = "https://brasa-caja.onrender.com"
     @State private var usuario = ""
     @State private var clave = ""
     @State private var sesion: Sesion?
@@ -170,10 +170,6 @@ struct Principal: View {
                         }
                     }
                 } else {
-                    Section("Conexión") {
-                        TextField("https://tu-servicio.onrender.com", text: $servidor)
-                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    }
                     Section("Ingresar") {
                         TextField("Usuario", text: $usuario).textInputAutocapitalization(.never).autocorrectionDisabled()
                         SecureField("Contraseña", text: $clave)
