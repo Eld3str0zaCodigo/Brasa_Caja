@@ -1,9 +1,10 @@
 FROM debian:bookworm-slim AS web
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git unzip xz-utils zip libglu1-mesa && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git unzip xz-utils zip libglu1-mesa libgtk-3-0 libasound2 && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch 3.50.1 https://github.com/flutter/flutter.git /opt/flutter
 ENV PATH="/opt/flutter/bin:$PATH"
 WORKDIR /src
 COPY brasa_caja/ ./
+ENV TAR_OPTIONS=--no-same-owner
 RUN flutter pub get --enforce-lockfile && flutter test && flutter build web --release --no-web-resources-cdn
 
 FROM php:8.3-apache
